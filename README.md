@@ -1,10 +1,10 @@
-# SimpMusic TV
+# Pulso
 
-Fork open source do [SimpMusic](https://github.com/maxrave-dev/SimpMusic) sendo adaptado de app de celular para **Android TV**.
+App de música para **Android TV**, fork open source do [SimpMusic](https://github.com/maxrave-dev/SimpMusic) adaptado de app de celular para TV (projeto antes chamado SimpMusic TV).
 
 ## Download
 
-Última versão de teste: **[Pulso TV v0.1.0 (debug)](https://github.com/Dokizer/simpmusic-tv/releases/tag/v0.1.0)**, APK direto [aqui](https://github.com/Dokizer/simpmusic-tv/raw/apk/pulso-tv-v0.1.0-debug.apk).
+Última versão de teste: **[Pulso TV v0.1.0 (debug)](https://github.com/Dokizer/Pulso/releases/tag/v0.1.0)**, APK direto [aqui](https://github.com/Dokizer/Pulso/raw/apk/pulso-tv-v0.1.0-debug.apk).
 
 ## Patches (aplicar nesta ordem)
 

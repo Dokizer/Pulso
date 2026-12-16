@@ -1,0 +1,660 @@
+diff --git a/app/src/main/java/com/example/data/remote/InnerTubeClient.kt b/app/src/main/java/com/example/data/remote/InnerTubeClient.kt
+index c2ad0e4..87f4f9e 100644
+--- a/app/src/main/java/com/example/data/remote/InnerTubeClient.kt
++++ b/app/src/main/java/com/example/data/remote/InnerTubeClient.kt
+@@ -263,9 +263,12 @@ class InnerTubeClient(
+         account: YouTubeAccount,
+         skipUrls: Set<String> = emptySet(),
+         skipSources: Set<String> = emptySet(),
+-    ): Result<List<ResolvedAudioStream>> {
++    ): Result<List<ResolvedAudioStream>> = withContext(Dispatchers.IO) {
++        // fetchVisitorData() faz rede bloqueante. Antes isto rodava na thread Main (o MusicPlayerManager
++        // usa Dispatchers.Main), levando NetworkOnMainThreadException, engolida pelo runCatching, e
++        // visitorData ficava vazio sempre que não estava salvo nas preferências.
+         val visitorData = account.visitorData.ifBlank { fetchVisitorData().orEmpty() }
+-        return streamResolver.resolvePlayableStreams(
++        streamResolver.resolvePlayableStreams(
+             videoId = videoId,
+             account = account,
+             visitorData = visitorData,
+diff --git a/app/src/main/java/com/example/data/remote/StreamResolver.kt b/app/src/main/java/com/example/data/remote/StreamResolver.kt
+index 504bef0..17cb5f9 100644
+--- a/app/src/main/java/com/example/data/remote/StreamResolver.kt
++++ b/app/src/main/java/com/example/data/remote/StreamResolver.kt
+@@ -24,6 +24,8 @@ data class ResolvedAudioStream(
+     val mimeType: String? = null,
+     val isHls: Boolean = false,
+     val sourceLabel: String = "InnerTube",
++    /** Tamanho total do arquivo (campo `contentLength` do InnerTube), usado pelo probe profundo. */
++    val contentLength: Long? = null,
+ )
+ 
+ class StreamResolver(
+@@ -36,6 +38,16 @@ class StreamResolver(
+         private const val WEB_USER_AGENT =
+             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+ 
++        // Orçamentos de tempo. Eram 1,8s/1,2s/2,8s: irreais para TV box (TLS lento + POST + probe).
++        private const val PRIMARY_CLIENT_TIMEOUT_MS = 12_000L
++        private const val FALLBACK_RACE_TIMEOUT_MS = 10_000L
++        private const val MIRROR_RACE_TIMEOUT_MS = 6_000L
++
++        // Desde ~17/08/2026 o YouTube serve o início do arquivo mas recusa (403) a partir de ~1 MiB
++        // para clientes "queimados" (ex.: ANDROID_VR). Por isso o probe precisa olhar DEPOIS de 1 MiB.
++        private const val PROBE_DEEP_OFFSET = 1_310_720L // 1,25 MiB
++        private const val PROBE_WINDOW = 8_192L
++
+         private val DEFAULT_PIPED_INSTANCES = listOf(
+             "https://pipedapi.kavin.rocks",
+             "https://pipedapi-libre.kavin.rocks",
+@@ -55,8 +67,9 @@ class StreamResolver(
+ 
+     private val fastClient: OkHttpClient by lazy {
+         httpClient.newBuilder()
+-            .connectTimeout(2500, TimeUnit.MILLISECONDS)
+-            .readTimeout(3500, TimeUnit.MILLISECONDS)
++            .connectTimeout(6_000, TimeUnit.MILLISECONDS)
++            .readTimeout(10_000, TimeUnit.MILLISECONDS)
++            .callTimeout(15_000, TimeUnit.MILLISECONDS)
+             .followRedirects(true)
+             .followSslRedirects(true)
+             .build()
+@@ -70,65 +83,86 @@ class StreamResolver(
+         skipSources: Set<String> = emptySet(),
+     ): Result<List<ResolvedAudioStream>> = withContext(Dispatchers.IO) {
+         runCatching {
+-            val fastWinner = withTimeoutOrNull(2_800L) {
+-                // 1. Race InnerTube player clients in parallel (capped at 1.8s)
+-                val profiles = buildInnerTubeProfiles(account)
+-                    .filterNot { it.clientName in skipSources }
+-                    .take(5)
+-                val botBlockedCount = java.util.concurrent.atomic.AtomicInteger(0)
+-                if (profiles.isNotEmpty()) {
+-                    val innerTubeWinner = withTimeoutOrNull(1_800L) {
+-                        raceFirstValidStreams(profiles) { profile ->
+-                            val candidates = try {
+-                                fetchInnerTubeCandidates(videoId, profile, account, visitorData)
+-                            } catch (e: BotBlockException) {
+-                                botBlockedCount.incrementAndGet()
+-                                throw e
+-                            }.filterNot { it.url in skipUrls || it.sourceLabel in skipSources }
+-                            val verified = mutableListOf<ResolvedAudioStream>()
+-                            for (candidate in candidates.take(2)) {
+-                                if (probeStreamUrl(candidate)) {
+-                                    verified.add(candidate)
+-                                    break
+-                                }
+-                            }
+-                            verified
+-                        }
+-                    }
+-                    if (!innerTubeWinner.isNullOrEmpty()) {
+-                        return@withTimeoutOrNull innerTubeWinner
+-                    }
+-                    // If all tested InnerTube clients returned bot/login gate, skip slow public mirrors
+-                    if (botBlockedCount.get() >= profiles.size) {
+-                        return@withTimeoutOrNull emptyList()
++            val profiles = buildInnerTubeProfiles(account)
++                .filterNot { it.clientName in skipSources }
++            val botBlockedCount = java.util.concurrent.atomic.AtomicInteger(0)
++
++            // Resolve + valida (probe profundo) os streams de UM cliente InnerTube.
++            fun resolveWithProfile(profile: PlayerClientProfile): List<ResolvedAudioStream> {
++                val candidates = try {
++                    fetchInnerTubeCandidates(videoId, profile, account, visitorData)
++                } catch (e: BotBlockException) {
++                    botBlockedCount.incrementAndGet()
++                    Log.w(TAG, "${profile.clientName}: verificação anti-bot (${e.message})")
++                    throw e
++                } catch (e: Exception) {
++                    Log.w(TAG, "${profile.clientName} falhou: ${e.message}")
++                    throw e
++                }.filterNot { it.url in skipUrls || it.sourceLabel in skipSources }
++
++                val verified = mutableListOf<ResolvedAudioStream>()
++                for (candidate in candidates.take(2)) {
++                    if (probeStreamUrl(candidate)) {
++                        verified.add(candidate)
++                        break
+                     }
+                 }
++                if (verified.isEmpty()) {
++                    Log.w(TAG, "${profile.clientName}: nenhum stream passou no probe (${candidates.size} candidatos)")
++                    return emptyList()
++                }
++                // Mantém alternativas do mesmo cliente atrás do stream validado, para o ExoPlayer
++                // ter para onde falhar (ex.: AAC -> Opus) antes de recorrer ao resolver de novo.
++                val alternates = candidates.filter { c -> verified.none { it.url == c.url } }.take(2)
++                return verified + alternates
++            }
+ 
+-                // 2. Race top Piped & Invidious instances in parallel with tight timeout
+-                val mirrorTasks = mutableListOf<suspend () -> List<ResolvedAudioStream>>()
+-                if ("Piped" !in skipSources) {
+-                    DEFAULT_PIPED_INSTANCES.take(2).forEach { instance ->
+-                        mirrorTasks += { fetchPipedFromInstance(instance, videoId, skipUrls, skipSources) }
+-                    }
++            // Camada 1: cliente preferido (VISIONOS) sozinho, com orçamento de tempo realista.
++            val primary = profiles.firstOrNull { it.preferred }
++            if (primary != null) {
++                val primaryStreams = withTimeoutOrNull(PRIMARY_CLIENT_TIMEOUT_MS) {
++                    runCatching { resolveWithProfile(primary) }.getOrDefault(emptyList())
+                 }
+-                if ("Invidious" !in skipSources) {
+-                    DEFAULT_INVIDIOUS_INSTANCES.take(1).forEach { instance ->
+-                        mirrorTasks += { fetchInvidiousFromInstance(instance, videoId, skipUrls, skipSources) }
+-                    }
++                if (!primaryStreams.isNullOrEmpty()) {
++                    return@runCatching primaryStreams.distinctBy { it.url }
+                 }
+-                if (mirrorTasks.isNotEmpty()) {
+-                    val mirrorWinner = withTimeoutOrNull(1_200L) {
+-                        raceFirstValidStreams(mirrorTasks) { task -> task() }
+-                    }
+-                    if (!mirrorWinner.isNullOrEmpty()) {
+-                        return@withTimeoutOrNull mirrorWinner
+-                    }
++            }
++
++            // Camada 2: demais clientes InnerTube em corrida.
++            val others = profiles.filter { it !== primary }.take(4)
++            if (others.isNotEmpty()) {
++                val raceWinner = withTimeoutOrNull(FALLBACK_RACE_TIMEOUT_MS) {
++                    raceFirstValidStreams(others) { profile -> resolveWithProfile(profile) }
+                 }
+-                emptyList()
++                if (!raceWinner.isNullOrEmpty()) {
++                    return@runCatching raceWinner.distinctBy { it.url }
++                }
++            }
++
++            // Se TODOS os clientes caíram em anti-bot, os espelhos públicos não vão ajudar: falha rápido.
++            if (profiles.isNotEmpty() && botBlockedCount.get() >= profiles.size) {
++                error("Fontes HTTP diretas indisponíveis no momento.")
+             }
+ 
+-            if (!fastWinner.isNullOrEmpty()) {
+-                return@runCatching fastWinner.distinctBy { it.url }
++            // Camada 3: espelhos públicos (Piped/Invidious) como último recurso.
++            val mirrorTasks = mutableListOf<suspend () -> List<ResolvedAudioStream>>()
++            if ("Piped" !in skipSources) {
++                DEFAULT_PIPED_INSTANCES.take(2).forEach { instance ->
++                    mirrorTasks += { fetchPipedFromInstance(instance, videoId, skipUrls, skipSources) }
++                }
++            }
++            if ("Invidious" !in skipSources) {
++                DEFAULT_INVIDIOUS_INSTANCES.take(1).forEach { instance ->
++                    mirrorTasks += { fetchInvidiousFromInstance(instance, videoId, skipUrls, skipSources) }
++                }
++            }
++            if (mirrorTasks.isNotEmpty()) {
++                val mirrorWinner = withTimeoutOrNull(MIRROR_RACE_TIMEOUT_MS) {
++                    raceFirstValidStreams(mirrorTasks) { task -> task() }
++                }
++                if (!mirrorWinner.isNullOrEmpty()) {
++                    return@runCatching mirrorWinner.distinctBy { it.url }
++                }
+             }
+             error("Fontes HTTP diretas indisponíveis no momento.")
+         }
+@@ -203,20 +237,27 @@ class StreamResolver(
+         val list = mutableListOf<PlayerClientProfile>()
+         val hasCookies = account.isLoggedIn && account.cookie.isNotBlank() && account.sapisid.isNotBlank()
+ 
++        // VISIONOS é o cliente padrão do yt-dlp/NewPipeExtractor desde ago/2026: devolve URLs diretas
++        // (sem cifra), sem PO token e sem player JS. Contexto copiado do `_base.py` do yt-dlp master;
++        // se o YouTube aposentar esta versão, a manutenção é atualizar clientVersion/osVersion abaixo.
++        //
++        // ANDROID_VR foi REMOVIDO da lista: desde ~17/08/2026 o YouTube responde 403 para esse cliente
++        // (do primeiro byte, ou após ~1 MiB), o que fazia o player tocar alguns segundos e morrer.
++        list += PlayerClientProfile(
++            endpoint = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
++            clientName = "VISIONOS",
++            apiClientName = "VISIONOS",
++            clientVersion = "1.02",
++            osName = "visionOS",
++            osVersion = "26.5.23O471",
++            deviceMake = "Apple",
++            deviceModel = "RealityDevice17,1",
++            userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
++            xClientName = "101",
++            preferred = true,
++        )
++
+         list += listOf(
+-            PlayerClientProfile(
+-                endpoint = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+-                clientName = "ANDROID_VR",
+-                apiClientName = "ANDROID_VR",
+-                clientVersion = "1.71.26",
+-                osName = "Android",
+-                osVersion = "12L",
+-                deviceMake = "Oculus",
+-                deviceModel = "Quest 3",
+-                userAgent = "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+-                xClientName = "28",
+-                androidSdkVersion = 32,
+-            ),
+             PlayerClientProfile(
+                 endpoint = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                 clientName = "IOS",
+@@ -430,6 +471,7 @@ class StreamResolver(
+                     else -> 100_000
+                 }
+                 val containerMime = if (mime.contains("mp4")) "audio/mp4" else "audio/webm"
++                val contentLength = fmt.optString("contentLength").toLongOrNull()
+                 candidates += ScoredStream(
+                     score = bitrate + codecBonus,
+                     stream = ResolvedAudioStream(
+@@ -439,6 +481,7 @@ class StreamResolver(
+                         mimeType = containerMime,
+                         isHls = false,
+                         sourceLabel = sourceLabel,
++                        contentLength = contentLength,
+                     ),
+                 )
+             }
+@@ -452,6 +495,7 @@ class StreamResolver(
+                 val mime = fmt.optString("mimeType")
+                 if (url.isBlank()) continue
+                 val bitrate = fmt.optInt("bitrate", 0)
++                val muxedLength = fmt.optString("contentLength").toLongOrNull()
+                 candidates += ScoredStream(
+                     score = bitrate + 50_000,
+                     stream = ResolvedAudioStream(
+@@ -461,6 +505,7 @@ class StreamResolver(
+                         mimeType = if (mime.contains("mp4")) "video/mp4" else null,
+                         isHls = false,
+                         sourceLabel = "${sourceLabel}_Muxed",
++                        contentLength = muxedLength,
+                     ),
+                 )
+             }
+@@ -634,20 +679,54 @@ class StreamResolver(
+                 return@runCatching probeHlsPlaylistAndSegment(stream)
+             }
+ 
+-            // Single fast probe: mid-stream range for googlevideo catches GVS/PO-token 403s in 1 round-trip
+             if (stream.url.contains("googlevideo.com") || stream.url.contains("videoplayback")) {
+-                return@runCatching probeByteRange(stream, "bytes=65536-73727", allow416 = false)
+-                    || probeByteRange(stream, rangeHeader = null, allow416 = false)
++                return@runCatching probeGoogleVideoDeep(stream)
+             }
+             probeByteRange(stream, rangeHeader = null, allow416 = false)
+         }.getOrDefault(false)
+     }
+ 
++    /**
++     * Probe "profundo" para googlevideo.
++     *
++     * O probe antigo lia 16 bytes em `bytes=65536-...` e, se falhasse, repetia a requisição SEM Range.
++     * Como o YouTube serve normalmente o primeiro ~1 MiB mesmo a clientes recusados, ambos passavam e
++     * o stream era dado como "verificado"; o ExoPlayer tocava um pouco e morria com HTTP 403.
++     * Agora lemos uma janela depois de 1 MiB (ou o fim do arquivo, se for curto) e NÃO caímos para
++     * a requisição sem Range quando o servidor recusa.
++     */
++    private fun probeGoogleVideoDeep(stream: ResolvedAudioStream): Boolean {
++        val length = stream.contentLength?.takeIf { it > 0L }
++        val start: Long
++        val end: Long
++        if (length != null && length <= PROBE_DEEP_OFFSET + PROBE_WINDOW) {
++            // Arquivo curto: não existe "depois de 1 MiB"; valida a cauda.
++            start = (length - PROBE_WINDOW).coerceAtLeast(0L)
++            end = length - 1
++        } else {
++            start = PROBE_DEEP_OFFSET
++            end = PROBE_DEEP_OFFSET + PROBE_WINDOW - 1
++        }
++        return when (probeRange(stream, "bytes=$start-$end")) {
++            ProbeOutcome.OK -> true
++            // Tamanho desconhecido e arquivo menor que o offset: só dá para validar o começo.
++            ProbeOutcome.OUT_OF_RANGE -> probeRange(stream, "bytes=0-${PROBE_WINDOW - 1}") == ProbeOutcome.OK
++            ProbeOutcome.FAILED -> false
++        }
++    }
++
++    private enum class ProbeOutcome { OK, OUT_OF_RANGE, FAILED }
++
+     private fun probeByteRange(
+         stream: ResolvedAudioStream,
+         rangeHeader: String?,
+         allow416: Boolean,
+     ): Boolean {
++        val outcome = probeRange(stream, rangeHeader)
++        return outcome == ProbeOutcome.OK || (allow416 && outcome == ProbeOutcome.OUT_OF_RANGE)
++    }
++
++    private fun probeRange(stream: ResolvedAudioStream, rangeHeader: String?): ProbeOutcome {
+         val builder = Request.Builder()
+             .url(stream.url)
+             .header("User-Agent", stream.userAgent)
+@@ -658,19 +737,19 @@ class StreamResolver(
+ 
+         return fastClient.newCall(builder.get().build()).execute().use { resp ->
+             val code = resp.code
+-            if (allow416 && code == 416) return@use true
++            if (code == 416) return@use ProbeOutcome.OUT_OF_RANGE
+             if (code !in listOf(200, 206)) {
+                 Log.w(TAG, "Probe ${stream.sourceLabel} (${rangeHeader ?: "GET"}) HTTP $code")
+-                return@use false
++                return@use ProbeOutcome.FAILED
+             }
+             val contentType = resp.header("Content-Type").orEmpty().lowercase()
+             if (contentType.contains("text/html") || contentType.contains("application/json")) {
+                 Log.w(TAG, "Probe ${stream.sourceLabel} retornou $contentType em vez de áudio")
+-                return@use false
++                return@use ProbeOutcome.FAILED
+             }
+             val sample = ByteArray(16)
+             val read = resp.body?.byteStream()?.read(sample) ?: -1
+-            read > 0
++            if (read > 0) ProbeOutcome.OK else ProbeOutcome.FAILED
+         }
+     }
+ 
+@@ -746,5 +825,7 @@ class StreamResolver(
+         val embedUrl: String? = null,
+         val sendAuthCookie: Boolean = false,
+         val mediaHeaders: Map<String, String> = mapOf("Accept" to "*/*"),
++        /** Cliente tentado sozinho e primeiro (camada 1), antes da corrida entre os demais. */
++        val preferred: Boolean = false,
+     )
+ }
+diff --git a/app/src/main/java/com/example/player/MusicPlayerManager.kt b/app/src/main/java/com/example/player/MusicPlayerManager.kt
+index 45d7e83..de7b43c 100644
+--- a/app/src/main/java/com/example/player/MusicPlayerManager.kt
++++ b/app/src/main/java/com/example/player/MusicPlayerManager.kt
+@@ -54,7 +54,9 @@ class MusicPlayerManager(
+ ) {
+     companion object {
+         private const val TAG = "SimpMusicPlayer"
+-        private const val MAX_BACKEND_RETRIES = 0
++        // Antes era 0: qualquer erro de reprodução (ex.: 403 depois de 1 MiB) ia direto para o WebView.
++        // Agora re-resolvemos o stream (URL nova / outro cliente) antes de desistir.
++        private const val MAX_BACKEND_RETRIES = 2
+     }
+ 
+     private val appContext = context.applicationContext
+@@ -97,9 +99,8 @@ class MusicPlayerManager(
+                 durationMs: Long,
+             ) {
+                 if (!usingWebAudio) return
+-                if (isPlaying || positionMs > 300L) {
+-                    preferWebAudioForSession = true
+-                }
++                // Não tornamos o WebView "permanente" na sessão: uma falha transitória do ExoPlayer
++                // não pode condenar todas as faixas seguintes ao caminho mais frágil (especialmente em TV).
+                 _state.update {
+                     it.copy(
+                         isResolvingStream = false,
+@@ -222,7 +223,12 @@ class MusicPlayerManager(
+             val track = activeTrack
+             val controller = mediaController
+             if (track != null && controller != null) {
+-                playCandidateOnController(controller, track, activeCandidates[nextIdx])
++                playCandidateOnController(
++                    controller,
++                    track,
++                    activeCandidates[nextIdx],
++                    _state.value.positionMs.coerceAtLeast(0L),
++                )
+                 return
+             }
+         }
+@@ -231,13 +237,18 @@ class MusicPlayerManager(
+         if (track != null && backendRetryCount < MAX_BACKEND_RETRIES) {
+             backendRetryCount++
+             val gen = trackLoadGeneration
++            val resumeMs = _state.value.positionMs.coerceAtLeast(0L)
++            // 1ª re-tentativa: mesmo cliente com URL nova (URLs expiram / falha pode ser transitória).
++            // 2ª em diante: pula os clientes que já falharam nesta faixa.
++            val skipSourcesForRetry = if (backendRetryCount <= 1) emptySet() else failedSourcesForTrack.toSet()
++            Log.w(TAG, "Re-resolvendo stream (tentativa $backendRetryCount/$MAX_BACKEND_RETRIES), retomando em ${resumeMs}ms")
+             streamResolveJob?.cancel()
+             streamResolveJob = scope.launch {
+                 _state.update { it.copy(isResolvingStream = true, isBuffering = true, errorMessage = null) }
+                 val nextStreams = catalogRepository.resolvePlayableStreams(
+                     item = track,
+                     skipUrls = failedUrlsForTrack.toSet(),
+-                    skipSources = failedSourcesForTrack.toSet(),
++                    skipSources = skipSourcesForRetry,
+                 )
+                 if (gen != trackLoadGeneration) return@launch
+                 nextStreams.onSuccess { (videoId, streams) ->
+@@ -252,7 +263,7 @@ class MusicPlayerManager(
+                     streams.forEach { s ->
+                         StreamHeadersStore.register(s.url, s.userAgent, s.headers, videoId)
+                     }
+-                    playCandidateOnController(controller, track, streams[0])
++                    playCandidateOnController(controller, track, streams[0], resumeMs)
+                 }.onFailure { err ->
+                     fallbackToWebAudio(track, activeVideoId, gen, err.message ?: buildErrorDetail(error, null, currentCandidate?.sourceLabel))
+                 }
+@@ -282,6 +293,7 @@ class MusicPlayerManager(
+         priorError: String?,
+     ) {
+         if (generation != trackLoadGeneration) return
++        Log.w(TAG, "Fallback para WebView. Motivo anterior: ${priorError ?: "desconhecido"}")
+         val resolvedId = knownVideoId?.takeIf { it.isNotBlank() }
+             ?: catalogRepository.resolveVideoId(track).getOrElse { err ->
+                 if (generation == trackLoadGeneration) {
+@@ -499,6 +511,7 @@ class MusicPlayerManager(
+         controller: MediaController,
+         track: CatalogItem,
+         stream: ResolvedAudioStream,
++        startPositionMs: Long = 0L,
+     ) {
+         usingWebAudio = false
+         val metadata = MediaMetadata.Builder()
+@@ -518,7 +531,7 @@ class MusicPlayerManager(
+             mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+         }
+ 
+-        controller.setMediaItem(mediaItemBuilder.build())
++        controller.setMediaItem(mediaItemBuilder.build(), startPositionMs)
+         controller.prepare()
+         controller.playWhenReady = true
+         controller.play()
+diff --git a/app/src/test/java/com/example/PlaybackExtractionTest.kt b/app/src/test/java/com/example/PlaybackExtractionTest.kt
+index b3d18ae..9f01f56 100644
+--- a/app/src/test/java/com/example/PlaybackExtractionTest.kt
++++ b/app/src/test/java/com/example/PlaybackExtractionTest.kt
+@@ -204,7 +204,7 @@ class PlaybackExtractionTest {
+                 val url = chain.request().url.toString()
+                 if (url.contains("youtubei/v1/player")) {
+                     val clientHeader = chain.request().header("X-Youtube-Client-Name")
+-                    val body = if (clientHeader == "28") {
++                    val body = if (clientHeader == "101") {
+                         """
+                         {
+                           "playabilityStatus": {"status": "OK"},
+@@ -259,7 +259,7 @@ class PlaybackExtractionTest {
+         assertTrue(result.isSuccess)
+         val streams = result.getOrThrow()
+         assertEquals(1, streams.size)
+-        assertEquals("ANDROID_VR", streams.first().sourceLabel)
++        assertEquals("VISIONOS", streams.first().sourceLabel)
+         assertTrue(streams.first().url.contains("googlevideo.com"))
+     }
+ 
+@@ -290,4 +290,180 @@ class PlaybackExtractionTest {
+         )
+         assertFalse(ok)
+     }
++
++    // ---------------------------------------------------------------------------------------------
++    // Regressões da quebra de ago/2026: o YouTube passou a servir só o primeiro ~1 MiB a clientes
++    // "queimados" (ANDROID_VR etc.) e depois responder 403. O probe antigo olhava só o começo.
++    // ---------------------------------------------------------------------------------------------
++
++    private fun rangeStart(rangeHeader: String?): Long =
++        rangeHeader?.removePrefix("bytes=")?.substringBefore('-')?.toLongOrNull() ?: 0L
++
++    private fun mediaResponse(chain: Interceptor.Chain, code: Int): Response {
++        val builder = Response.Builder()
++            .request(chain.request())
++            .protocol(Protocol.HTTP_1_1)
++            .code(code)
++            .message(if (code == 206) "Partial Content" else "Forbidden")
++        return if (code == 206) {
++            builder
++                .header("Content-Type", "audio/mp4")
++                .body(ByteArray(32) { 1 }.toResponseBody("audio/mp4".toMediaType()))
++                .build()
++        } else {
++            builder.body(ByteArray(0).toResponseBody(null)).build()
++        }
++    }
++
++    private fun resolverWithFirstMegabyteOnlyCdn(): StreamResolver {
++        val client = OkHttpClient.Builder()
++            .addInterceptor(Interceptor { chain ->
++                val start = rangeStart(chain.request().header("Range"))
++                mediaResponse(chain, if (start >= 1_048_576L) 403 else 206)
++            })
++            .build()
++        return StreamResolver(httpClient = client, sapisidHashProvider = { _, _ -> "" })
++    }
++
++    @Test
++    fun probeStreamUrl_rejectsStreamThatOnlyServesTheFirstMegabyte() {
++        val resolver = resolverWithFirstMegabyteOnlyCdn()
++        val burned = ResolvedAudioStream(
++            url = "https://rr1---sn.googlevideo.com/videoplayback?id=burned&itag=140",
++            userAgent = "TestAgent/1.0",
++            contentLength = 3_400_000L,
++        )
++        assertFalse(resolver.probeStreamUrl(burned))
++        // Sem contentLength conhecido o resultado tem que ser o mesmo.
++        assertFalse(resolver.probeStreamUrl(burned.copy(contentLength = null)))
++    }
++
++    @Test
++    fun probeStreamUrl_acceptsStreamThatServesTheWholeFile() {
++        val client = OkHttpClient.Builder()
++            .addInterceptor(Interceptor { chain -> mediaResponse(chain, 206) })
++            .build()
++        val resolver = StreamResolver(httpClient = client, sapisidHashProvider = { _, _ -> "" })
++        val healthy = ResolvedAudioStream(
++            url = "https://rr1---sn.googlevideo.com/videoplayback?id=healthy&itag=140",
++            userAgent = "TestAgent/1.0",
++            contentLength = 3_400_000L,
++        )
++        assertTrue(resolver.probeStreamUrl(healthy))
++    }
++
++    @Test
++    fun probeStreamUrl_validatesTheTailOfShortFiles() {
++        val requestedRanges = mutableListOf<String?>()
++        val client = OkHttpClient.Builder()
++            .addInterceptor(Interceptor { chain ->
++                requestedRanges += chain.request().header("Range")
++                mediaResponse(chain, 206)
++            })
++            .build()
++        val resolver = StreamResolver(httpClient = client, sapisidHashProvider = { _, _ -> "" })
++        val shortTrack = ResolvedAudioStream(
++            url = "https://rr1---sn.googlevideo.com/videoplayback?id=short&itag=140",
++            userAgent = "TestAgent/1.0",
++            contentLength = 600_000L,
++        )
++        assertTrue(resolver.probeStreamUrl(shortTrack))
++        assertEquals("bytes=591808-599999", requestedRanges.first())
++    }
++
++    @Test
++    fun resolvePlayableStreams_doesNotAcceptFallbackClientWhoseUrlsDieAfterFirstMegabyte() = runBlocking {
++        val client = OkHttpClient.Builder()
++            .addInterceptor(Interceptor { chain ->
++                val url = chain.request().url.toString()
++                if (url.contains("youtubei/v1/player")) {
++                    // VISIONOS (101) bloqueado; IOS (5) devolve uma URL "queimada".
++                    val body = if (chain.request().header("X-Youtube-Client-Name") == "5") {
++                        """
++                        {
++                          "playabilityStatus": {"status": "OK"},
++                          "streamingData": {
++                            "adaptiveFormats": [
++                              {
++                                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
++                                "bitrate": 128000,
++                                "contentLength": "3400000",
++                                "url": "https://rr1---sn.googlevideo.com/videoplayback?id=burned&itag=140"
++                              }
++                            ]
++                          }
++                        }
++                        """.trimIndent()
++                    } else {
++                        """{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in"}}"""
++                    }
++                    return@Interceptor Response.Builder()
++                        .request(chain.request())
++                        .protocol(Protocol.HTTP_1_1)
++                        .code(200)
++                        .message("OK")
++                        .body(body.toResponseBody("application/json".toMediaType()))
++                        .build()
++                }
++                if (url.contains("googlevideo.com/videoplayback")) {
++                    val start = rangeStart(chain.request().header("Range"))
++                    return@Interceptor mediaResponse(chain, if (start >= 1_048_576L) 403 else 206)
++                }
++                Response.Builder()
++                    .request(chain.request())
++                    .protocol(Protocol.HTTP_1_1)
++                    .code(404)
++                    .message("Not Found")
++                    .body(ByteArray(0).toResponseBody(null))
++                    .build()
++            })
++            .build()
++
++        val resolver = StreamResolver(httpClient = client, sapisidHashProvider = { _, _ -> "" })
++        val result = resolver.resolvePlayableStreams("4NRXx6U8ABQ", YouTubeAccount(), "visitor123")
++        assertTrue("Stream que morre após 1 MiB não pode ser aceito", result.isFailure)
++    }
++
++    @Test
++    fun resolvePlayableStreams_triesVisionOsFirstAndDoesNotTouchOtherClientsWhenItWorks() = runBlocking {
++        val otherClientCalls = AtomicInteger(0)
++        val client = OkHttpClient.Builder()
++            .addInterceptor(Interceptor { chain ->
++                val url = chain.request().url.toString()
++                if (url.contains("youtubei/v1/player")) {
++                    val clientName = chain.request().header("X-Youtube-Client-Name")
++                    if (clientName != "101") otherClientCalls.incrementAndGet()
++                    val body = """
++                        {
++                          "playabilityStatus": {"status": "OK"},
++                          "streamingData": {
++                            "adaptiveFormats": [
++                              {
++                                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
++                                "bitrate": 128000,
++                                "contentLength": "3400000",
++                                "url": "https://rr1---sn.googlevideo.com/videoplayback?id=client$clientName&itag=140"
++                              }
++                            ]
++                          }
++                        }
++                    """.trimIndent()
++                    return@Interceptor Response.Builder()
++                        .request(chain.request())
++                        .protocol(Protocol.HTTP_1_1)
++                        .code(200)
++                        .message("OK")
++                        .body(body.toResponseBody("application/json".toMediaType()))
++                        .build()
++                }
++                mediaResponse(chain, 206)
++            })
++            .build()
++
++        val resolver = StreamResolver(httpClient = client, sapisidHashProvider = { _, _ -> "" })
++        val streams = resolver.resolvePlayableStreams("4NRXx6U8ABQ", YouTubeAccount(), "visitor123").getOrThrow()
++
++        assertEquals("VISIONOS", streams.first().sourceLabel)
++        assertEquals(0, otherClientCalls.get())
++    }
+ }

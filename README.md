@@ -2,6 +2,10 @@
 
 Fork open source do [SimpMusic](https://github.com/maxrave-dev/SimpMusic) sendo adaptado de app de celular para **Android TV**.
 
+## Download
+
+Última versão de teste: **[Pulso TV v0.1.0 (debug)](https://github.com/Dokizer/simpmusic-tv/releases/tag/v0.1.0)**, APK direto [aqui](https://github.com/Dokizer/simpmusic-tv/raw/apk/pulso-tv-v0.1.0-debug.apk).
+
 ## Patches (aplicar nesta ordem)
 
 ### 1. `patches/fix-player-visionos.patch` — correção do player (dez/2026)

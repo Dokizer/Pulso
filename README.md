@@ -35,3 +35,19 @@ git apply --check patches/02-faster-start.patch && git apply patches/02-faster-s
 - Os parâmetros do cliente `VISIONOS` (versão, `osVersion`, client-name 101) vêm do `_base.py` do yt-dlp e envelhecem; podem precisar de atualização periódica.
 - Os patches foram validados apenas quanto à sintaxe (`kotlinc`) e a aplicação limpa (`git apply --check`); os testes precisam ser executados localmente com Gradle e o app testado na TV.
 - Se ainda falhar, use `logcat` com as tags `SimpMusicStreamResolver` e `SimpMusicPlayer`.
+
+## Telas
+
+Interface atual, "Pulso" (tema escuro com verde-limão, navegação por D-pad, 1920x1080).
+
+| Início | Buscar |
+| --- | --- |
+| ![Início](screenshots/01-inicio.png) | ![Buscar](screenshots/02-buscar.png) |
+
+| Detalhes da playlist | Em reprodução |
+| --- | --- |
+| ![Detalhes da playlist](screenshots/03-detalhes-playlist.png) | ![Em reprodução](screenshots/04-em-reproducao.png) |
+
+| Conectar contas |
+| --- |
+| ![Conectar contas](screenshots/05-conectar-contas.png) |

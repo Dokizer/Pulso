@@ -1,0 +1,304 @@
+diff --git a/app/src/main/java/com/example/data/remote/InnerTubeClient.kt b/app/src/main/java/com/example/data/remote/InnerTubeClient.kt
+index 87f4f9e..91e62cc 100644
+--- a/app/src/main/java/com/example/data/remote/InnerTubeClient.kt
++++ b/app/src/main/java/com/example/data/remote/InnerTubeClient.kt
+@@ -263,6 +263,7 @@ class InnerTubeClient(
+         account: YouTubeAccount,
+         skipUrls: Set<String> = emptySet(),
+         skipSources: Set<String> = emptySet(),
++        verifyPrimary: Boolean = true,
+     ): Result<List<ResolvedAudioStream>> = withContext(Dispatchers.IO) {
+         // fetchVisitorData() faz rede bloqueante. Antes isto rodava na thread Main (o MusicPlayerManager
+         // usa Dispatchers.Main), levando NetworkOnMainThreadException, engolida pelo runCatching, e
+@@ -274,6 +275,7 @@ class InnerTubeClient(
+             visitorData = visitorData,
+             skipUrls = skipUrls,
+             skipSources = skipSources,
++            verifyPrimary = verifyPrimary,
+         )
+     }
+ 
+diff --git a/app/src/main/java/com/example/data/remote/StreamResolver.kt b/app/src/main/java/com/example/data/remote/StreamResolver.kt
+index 17cb5f9..4679586 100644
+--- a/app/src/main/java/com/example/data/remote/StreamResolver.kt
++++ b/app/src/main/java/com/example/data/remote/StreamResolver.kt
+@@ -81,6 +81,10 @@ class StreamResolver(
+         visitorData: String,
+         skipUrls: Set<String> = emptySet(),
+         skipSources: Set<String> = emptySet(),
++        // false = "partida otimista": o cliente preferido (VISIONOS) devolve o stream SEM o probe de rede
++        // (economiza 1 RTT + 1 handshake TLS antes do play). Se o stream for ruim, o ExoPlayer falha e o
++        // MusicPlayerManager re-resolve com verifyPrimary = true. Os demais clientes sempre são validados.
++        verifyPrimary: Boolean = true,
+     ): Result<List<ResolvedAudioStream>> = withContext(Dispatchers.IO) {
+         runCatching {
+             val profiles = buildInnerTubeProfiles(account)
+@@ -100,6 +104,13 @@ class StreamResolver(
+                     throw e
+                 }.filterNot { it.url in skipUrls || it.sourceLabel in skipSources }
+ 
++                if (profile.preferred && !verifyPrimary) {
++                    if (candidates.isEmpty()) {
++                        Log.w(TAG, "${profile.clientName}: sem streams utilizáveis")
++                    }
++                    return candidates.take(3)
++                }
++
+                 val verified = mutableListOf<ResolvedAudioStream>()
+                 for (candidate in candidates.take(2)) {
+                     if (probeStreamUrl(candidate)) {
+diff --git a/app/src/main/java/com/example/data/repository/CatalogRepository.kt b/app/src/main/java/com/example/data/repository/CatalogRepository.kt
+index 56e73f5..5ba9ec9 100644
+--- a/app/src/main/java/com/example/data/repository/CatalogRepository.kt
++++ b/app/src/main/java/com/example/data/repository/CatalogRepository.kt
+@@ -277,14 +277,71 @@ class CatalogRepository(
+         )
+     }
+ 
++    private data class CachedStreams(
++        val streams: List<ResolvedAudioStream>,
++        val expiresAtMs: Long,
++    )
++
++    // Streams já resolvidos por videoId. As URLs do googlevideo valem horas (parâmetro `expire`),
++    // então re-tocar uma faixa ou tocar a próxima (pré-buscada) não precisa de nenhuma ida à rede.
++    private val streamCache = java.util.concurrent.ConcurrentHashMap<String, CachedStreams>()
++
++    private fun cacheTtlMs(streams: List<ResolvedAudioStream>): Long {
++        val now = System.currentTimeMillis()
++        val expireSec = streams.firstOrNull()?.url
++            ?.let { Regex("[?&]expire=(\\d+)").find(it)?.groupValues?.get(1)?.toLongOrNull() }
++        val ttl = if (expireSec != null) {
++            expireSec * 1000L - now - 10 * 60_000L // margem de 10 min antes do vencimento real
++        } else {
++            20 * 60_000L
++        }
++        return ttl.coerceIn(0L, 60 * 60_000L)
++    }
++
++    private fun cachedStreams(videoId: String): List<ResolvedAudioStream>? {
++        val entry = streamCache[videoId] ?: return null
++        if (entry.expiresAtMs <= System.currentTimeMillis()) {
++            streamCache.remove(videoId)
++            return null
++        }
++        return entry.streams
++    }
++
+     suspend fun resolvePlayableStreams(
+         item: CatalogItem,
+         skipUrls: Set<String> = emptySet(),
+         skipSources: Set<String> = emptySet(),
+     ): Result<Pair<String, List<ResolvedAudioStream>>> {
+-        val ytAccount = prefs.getYouTubeAccountSnapshot()
+         val videoId = resolveVideoId(item).getOrElse { return Result.failure(it) }
+-        return innerTubeClient.resolveAudioStreams(videoId, ytAccount, skipUrls, skipSources)
+-            .map { videoId to it }
++
++        // Re-tentativa (algo falhou): descarta o cache e valida a fundo o que vier.
++        val isRetry = skipUrls.isNotEmpty() || skipSources.isNotEmpty()
++        if (isRetry) {
++            streamCache.remove(videoId)
++        } else {
++            cachedStreams(videoId)?.let { return Result.success(videoId to it) }
++        }
++
++        val ytAccount = prefs.getYouTubeAccountSnapshot()
++        return innerTubeClient.resolveAudioStreams(
++            videoId = videoId,
++            account = ytAccount,
++            skipUrls = skipUrls,
++            skipSources = skipSources,
++            verifyPrimary = isRetry,
++        ).onSuccess { streams ->
++            if (streams.isNotEmpty()) {
++                if (streamCache.size > 50) streamCache.clear()
++                streamCache[videoId] = CachedStreams(
++                    streams = streams,
++                    expiresAtMs = System.currentTimeMillis() + cacheTtlMs(streams),
++                )
++            }
++        }.map { videoId to it }
++    }
++
++    /** Resolve em segundo plano e deixa no cache; falhas são ignoradas (a faixa resolve normal depois). */
++    suspend fun prefetchPlayableStreams(item: CatalogItem) {
++        runCatching { resolvePlayableStreams(item) }
+     }
+ }
+diff --git a/app/src/main/java/com/example/player/MusicPlayerManager.kt b/app/src/main/java/com/example/player/MusicPlayerManager.kt
+index de7b43c..1eaf2be 100644
+--- a/app/src/main/java/com/example/player/MusicPlayerManager.kt
++++ b/app/src/main/java/com/example/player/MusicPlayerManager.kt
+@@ -3,6 +3,7 @@ package com.example.player
+ import android.content.ComponentName
+ import android.content.Context
+ import android.net.Uri
++import android.os.SystemClock
+ import android.util.Log
+ import androidx.annotation.OptIn
+ import androidx.core.content.ContextCompat
+@@ -74,6 +75,11 @@ class MusicPlayerManager(
+     private var positionTickerJob: Job? = null
+     private var streamResolveJob: Job? = null
+     private var nextPrewarmJob: Job? = null
++    private var nextStreamsPrefetchJob: Job? = null
++
++    // Medição de latência (ver logcat, tag SimpMusicPlayer, mensagens "[timing]").
++    @Volatile private var loadStartedAtMs: Long = 0L
++    @Volatile private var firstPlayLogged: Boolean = true
+ 
+     private var trackLoadGeneration: Long = 0L
+     private var activeTrack: CatalogItem? = null
+@@ -177,6 +183,10 @@ class MusicPlayerManager(
+     private val playerListener = object : Player.Listener {
+         override fun onIsPlayingChanged(isPlaying: Boolean) {
+             if (usingWebAudio) return
++            if (isPlaying && !firstPlayLogged) {
++                firstPlayLogged = true
++                Log.i(TAG, "[timing] primeiro som em ${SystemClock.elapsedRealtime() - loadStartedAtMs}ms (total desde o clique)")
++            }
+             _state.update {
+                 it.copy(
+                     isPlaying = isPlaying,
+@@ -411,6 +421,8 @@ class MusicPlayerManager(
+         failedUrlsForTrack.clear()
+         failedSourcesForTrack.clear()
+         backendRetryCount = 0
++        loadStartedAtMs = SystemClock.elapsedRealtime()
++        firstPlayLogged = false
+         usingWebAudio = false
+         webViewAudioController.stop()
+         webViewAudioController.warmUp()
+@@ -438,6 +450,7 @@ class MusicPlayerManager(
+                 return@launch
+             }
+             if (generation != trackLoadGeneration) return@launch
++            Log.i(TAG, "[timing] videoId resolvido em ${SystemClock.elapsedRealtime() - loadStartedAtMs}ms")
+             activeVideoId = resolvedVideoId
+ 
+             val trackWithVideoId = if (track.videoId.isNullOrBlank()) {
+@@ -464,10 +477,12 @@ class MusicPlayerManager(
+ 
+             val streamResult = catalogRepository.resolvePlayableStreams(trackWithVideoId)
+             if (generation != trackLoadGeneration) return@launch
++            Log.i(TAG, "[timing] streams resolvidos em ${SystemClock.elapsedRealtime() - loadStartedAtMs}ms")
+ 
+             streamResult.onSuccess { (videoId, streams) ->
+                 val controller = awaitController()
+                 if (generation != trackLoadGeneration) return@onSuccess
++                Log.i(TAG, "[timing] controller pronto em ${SystemClock.elapsedRealtime() - loadStartedAtMs}ms")
+                 if (controller == null) {
+                     fallbackToWebAudio(trackWithVideoId, videoId, generation, null)
+                     return@onSuccess
+@@ -481,6 +496,7 @@ class MusicPlayerManager(
+                 }
+ 
+                 playCandidateOnController(controller, trackWithVideoId, streams[0])
++                prefetchNextTrackStreams(index)
+             }.onFailure { err ->
+                 if (generation != trackLoadGeneration) return@onFailure
+                 fallbackToWebAudio(trackWithVideoId, resolvedVideoId, generation, err.message)
+@@ -507,6 +523,19 @@ class MusicPlayerManager(
+         }
+     }
+ 
++    /**
++     * Resolve em segundo plano os streams da PRÓXIMA faixa para que ela comece sem espera.
++     * Espera um instante para não competir com o início da faixa atual numa TV fraca.
++     */
++    private fun prefetchNextTrackStreams(currentIndex: Int) {
++        nextStreamsPrefetchJob?.cancel()
++        nextStreamsPrefetchJob = scope.launch {
++            delay(2_000L)
++            val nextItem = _state.value.queue.getOrNull(currentIndex + 1) ?: return@launch
++            catalogRepository.prefetchPlayableStreams(nextItem)
++        }
++    }
++
+     private fun playCandidateOnController(
+         controller: MediaController,
+         track: CatalogItem,
+diff --git a/app/src/main/java/com/example/player/PlaybackService.kt b/app/src/main/java/com/example/player/PlaybackService.kt
+index 5ab2ea5..ef07684 100644
+--- a/app/src/main/java/com/example/player/PlaybackService.kt
++++ b/app/src/main/java/com/example/player/PlaybackService.kt
+@@ -14,6 +14,7 @@ import androidx.media3.datasource.DataSpec
+ import androidx.media3.datasource.DefaultDataSource
+ import androidx.media3.datasource.HttpDataSource
+ import androidx.media3.datasource.HttpUtil
++import androidx.media3.exoplayer.DefaultLoadControl
+ import androidx.media3.exoplayer.DefaultRenderersFactory
+ import androidx.media3.exoplayer.ExoPlayer
+ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+@@ -50,7 +51,14 @@ class PlaybackService : MediaSessionService() {
+         val renderersFactory = DefaultRenderersFactory(this)
+             .setEnableDecoderFallback(true)
+ 
++        // Áudio é leve: começar a tocar com 1s em buffer (padrão: 2,5s) reduz a espera inicial.
++        // Parâmetros: min 15s, max 50s, início 1s, retomada após rebuffer 2,5s.
++        val loadControl = DefaultLoadControl.Builder()
++            .setBufferDurationsMs(15_000, 50_000, 1_000, 2_500)
++            .build()
++
+         val player = ExoPlayer.Builder(this, renderersFactory)
++            .setLoadControl(loadControl)
+             .setMediaSourceFactory(mediaSourceFactory)
+             .setAudioAttributes(audioAttributes, true)
+             .setHandleAudioBecomingNoisy(true)
+diff --git a/app/src/test/java/com/example/PlaybackExtractionTest.kt b/app/src/test/java/com/example/PlaybackExtractionTest.kt
+index 9f01f56..c84fc51 100644
+--- a/app/src/test/java/com/example/PlaybackExtractionTest.kt
++++ b/app/src/test/java/com/example/PlaybackExtractionTest.kt
+@@ -466,4 +466,51 @@ class PlaybackExtractionTest {
+         assertEquals("VISIONOS", streams.first().sourceLabel)
+         assertEquals(0, otherClientCalls.get())
+     }
++
++    @Test
++    fun resolvePlayableStreams_optimisticStartSkipsNetworkProbeForPreferredClient() = runBlocking {
++        val mediaCalls = AtomicInteger(0)
++        val client = OkHttpClient.Builder()
++            .addInterceptor(Interceptor { chain ->
++                val url = chain.request().url.toString()
++                if (url.contains("youtubei/v1/player")) {
++                    val body = """
++                        {
++                          "playabilityStatus": {"status": "OK"},
++                          "streamingData": {
++                            "adaptiveFormats": [
++                              {
++                                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
++                                "bitrate": 128000,
++                                "contentLength": "3400000",
++                                "url": "https://rr1---sn.googlevideo.com/videoplayback?id=fast&itag=140"
++                              }
++                            ]
++                          }
++                        }
++                    """.trimIndent()
++                    return@Interceptor Response.Builder()
++                        .request(chain.request())
++                        .protocol(Protocol.HTTP_1_1)
++                        .code(200)
++                        .message("OK")
++                        .body(body.toResponseBody("application/json".toMediaType()))
++                        .build()
++                }
++                mediaCalls.incrementAndGet()
++                mediaResponse(chain, 206)
++            })
++            .build()
++
++        val resolver = StreamResolver(httpClient = client, sapisidHashProvider = { _, _ -> "" })
++        val streams = resolver.resolvePlayableStreams(
++            "4NRXx6U8ABQ",
++            YouTubeAccount(),
++            "visitor123",
++            verifyPrimary = false,
++        ).getOrThrow()
++
++        assertEquals("VISIONOS", streams.first().sourceLabel)
++        assertEquals("Partida otimista não pode tocar no CDN antes do play", 0, mediaCalls.get())
++    }
+ }
